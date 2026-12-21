@@ -1384,6 +1384,61 @@ def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle)
             assert request["status"] == (503 if request is failed else 200)
 
 
+def test_out_s3_blob_single_part_above_5mib_uses_put_object(tmp_path):
+    # Larger than 5 MiB, but a single part with the default part_size.
+    blob = tmp_path / "single.bin"
+    blob.write_bytes(b"s" * 6000000)
+    config = {
+        "service": {
+            "flush": 0.1, "grace": 5, "log_level": "info",
+            "http_server": "on", "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+        },
+        "pipeline": {
+            "inputs": [
+                {"name": "blob", "tag": "blobs", "path": str(tmp_path / "*.bin"),
+                 "database_file": str(tmp_path / "input.db"), "scan_refresh_interval": "1s"},
+            ],
+            "outputs": [{
+                "name": "s3", "match": "*",
+                "bucket": "single-part-bucket", "region": "us-east-1",
+                "endpoint": "http://127.0.0.1:${TEST_SUITE_HTTP_PORT}",
+                "store_dir": str(tmp_path / "store"),
+                "blob_database_file": str(tmp_path / "output.db"),
+                "upload_parts_timeout": "1s",
+            }],
+        },
+    }
+    config_file = tmp_path / "single_part_blob.yaml"
+    config_file.write_text(yaml.safe_dump(config))
+
+    service = Service(str(config_file), shutdown_timeout=30)
+    service.start()
+
+    def blob_sent():
+        assert service.service.flb.process.poll() is None
+        return any(request["method"] in ("PUT", "POST") and request.get("status") == 200
+                   and request["body"] == blob.read_bytes()
+                   for request in data_storage["requests"])
+
+    service.service.wait_for_condition(blob_sent, timeout=60,
+                                       description="single part blob upload")
+    # leave time for a commit pass, which is where a multipart upload is completed
+    time.sleep(3)
+    process = service.service.flb.process
+    service.stop()
+    assert process.returncode == 0
+
+    sent = [(request["method"], request["path"], request.get("status"))
+            for request in data_storage["requests"]]
+    # no multipart upload is started, so none is left behind uncompleted
+    assert not any("uploads" in path or "uploadId=" in path for _, path, _ in sent), sent
+    puts = [request for request in data_storage["requests"]
+            if request["method"] == "PUT" and request.get("status") == 200]
+    assert len(puts) == 1, sent
+    assert puts[0]["body"] == blob.read_bytes()
+    assert "/single-part-bucket/blobs/" in puts[0]["path"]
+
+
 @pytest.mark.parametrize(("scheme", "explicit_port", "https_proxy"), [
     ("http", True, False),
     ("http", False, False),
