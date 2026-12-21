@@ -4518,13 +4518,13 @@ release_blob_metadata:
 
     put_object_required = FLB_FALSE;
 
-
-    if (part_id == 0) {
-        if (part_count == 1) {
-            if (out_size <=  MIN_CHUNKED_UPLOAD_SIZE) {
-                put_object_required = FLB_TRUE;
-            }
-        }
+    /*
+     * A file sent in a single part goes out with PutObject whatever its size:
+     * the commit step only completes multipart uploads of files with more
+     * than one part.
+     */
+    if (part_id == 0 && part_count == 1) {
+        put_object_required = FLB_TRUE;
     }
 
     if (put_object_required == FLB_TRUE) {
